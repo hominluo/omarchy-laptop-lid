@@ -1,5 +1,82 @@
 # Changelog
 
+## 1.2.0
+
+- Qt 6.12 (Omarchy 4.5 and later) has a `Color` type of its own that can hide
+  the shell's palette. The plugin now names the palette as `Commons.Color`.
+- **Keep running on AC now suspends on battery, and Keep running on battery
+  now holds the lid.** Since 1.0.0 the plugin's "on battery" value was a QML
+  property named `onBattery` next to one named `battery`, and QML reads
+  `onBattery: ...` as a change handler for `battery`, not as a value. It was
+  therefore always false: the AC-only mode kept the machine awake on battery
+  (in a bag), the battery-only mode never inhibited, the panel always said
+  "On AC" and the battery warning never appeared. The 1.1.0 entry blamed a
+  stale USB-C port; that was not the cause. No property name in the plugin
+  starts with `on` any more, and the decisions are covered by
+  `node tests/policy.test.js`.
+- **One policy on every monitor.** The bar builds one copy of each widget per
+  monitor, and each copy used to run its own mode, inhibitor and lid watcher:
+  a mode picked on one screen left the other copy holding the lid open, every
+  new copy (a monitor plugged in) killed the others' inhibitors, and the
+  screen could lock twice. The policy now lives in a shell service
+  (`Service.qml`); the bar icons are views of it.
+- **A shell restart no longer suspends a laptop kept running with the lid
+  shut.** The inhibitor used to drop the moment the shell went away, and
+  logind suspends a closed lid as soon as nothing inhibits it. `bin/lid-inhibit`
+  now releases only when the plugin asks it to; if the shell goes away with the
+  lid shut it holds for up to 30 seconds and lets go as soon as the next
+  shell's inhibitor is in place. The new shell takes its own lock before
+  retiring the old one. With the lid open, or if no shell returns, the stock
+  action applies as before.
+- The panel and `ctl status` report the inhibitor logind actually granted
+  (`inhibiting`), not merely the requested one, and show logind's refusal
+  (`lastError`) instead of claiming "keep running" while retrying.
+- Lid inhibitors held by others — Omarchy's clamshell inhibitor for USB-C
+  displays, a presentation tool — are shown, and count toward what a lid close
+  does (`otherLidInhibitors`, `effective`).
+- Docked state and logind's policy are polled with the power source and
+  re-read when a monitor comes or goes, instead of only when the panel opens.
+- Omarchy's own lid lock is recognised on Apple Silicon too, and re-checked
+  when Hyprland reloads its config.
+- Without Omarchy's lid lock, the plugin polls the lid every second while it
+  may have to lock.
+- The lock toggle can be set in any mode, and `ctl lock on|off` sets it from a
+  script.
+- The helper is found next to the plugin wherever it is installed, not at a
+  fixed path.
+- Unplugging an external display while the lid is shut now locks the screen
+  when the machine keeps running. The close itself skipped the lock (docked),
+  and without the plugin logind would have suspended and locked at that point.
+  This also covers a shell that started with the lid already shut while docked,
+  and a display pulled in the moment the lid closed. Headless outputs (wayvnc,
+  Sunshine) do not count as docked.
+- A shell that hangs rather than dies no longer keeps the lid held forever:
+  the shell sends the helper a heartbeat, and 20 seconds of silence count as a
+  vanished shell. The helper counts that time in one-second waits rather than
+  reading the wall clock, so a suspend or a clock step does not end the lock,
+  and it recognises a supervisor the hung shell never reaped as gone.
+- "Plugged in" now follows logind alone; a pack reporting "discharging" (some
+  firmwares do at a charge limit or on a weak charger) no longer releases the
+  lid. With the lid shut, a power-only change must hold for a few seconds
+  before the lid is released, since releasing suspends at once.
+- The system-config warning is judged on the half a mode leaves to logind
+  (battery for the AC mode, AC for the battery mode), not on the power source
+  of the moment.
+- `block-weak` lid inhibitors from other programs count as holding the lid.
+- `ctl status` gains `conflictDetail`: the power half a conflict is in, its
+  action and the setting behind it.
+- A holder left by an earlier shell is shown, counted, and retired when the
+  current mode wants nothing held. Two holders orphaned in quick succession no
+  longer take each other for the next shell and both let go.
+- The plugin locks on every undocked lid close where it does the locking
+  (Omarchy's own lid lock does the same), instead of deciding from a possibly
+  stale view of who holds the lid.
+- Without an ACPI lid, the lid is polled through logind every second while the
+  plugin may have to lock.
+- Omarchy's lid lock is recognised only from the binding for this machine's
+  own lid switch; Omarchy binds the Apple SMC switch on every machine, which
+  would otherwise always look present.
+
 ## 1.1.2
 
 - The local-development note in the README linked the wrong way round: it made

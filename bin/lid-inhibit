@@ -1,36 +1,224 @@
-#!/bin/sh
-# Hold a logind lid-switch inhibitor only while the shell that started it
-# lives. Quickshell does not take its children with it when it crashes, and
-# a leftover inhibitor with the lid shut would keep the machine awake with
-# nobody there to lock the screen. Two watches cover both failure modes:
-# this process watches its parent (the shell), and systemd-inhibit's child
-# watches this process, so even a SIGKILL of the supervisor releases the
-# lock within a second.
+#!/bin/bash
+# Hold logind's handle-lid-switch inhibitor for the Laptop Lid plugin.
+#
+#   lid-inhibit            hold it until told to release (run by Service.qml)
+#   lid-inhibit --sweep    end every other Laptop Lid inhibitor, then exit
+#   lid-inhibit --hold P   internal: the command systemd-inhibit runs
+#
+# Releasing is explicit: the plugin writes "release" on stdin. A signal or a
+# vanished shell is not a release, because the two cases want different
+# outcomes:
+#
+# - The plugin stops holding (mode change, power source change): release at
+#   once, so logind applies the stock lid action.
+# - The shell went away (a restart, a crash, a SIGKILL of this script, or a
+#   shell so stuck that its heartbeat stopped - see HEARTBEAT): with
+#   the lid open nothing is at stake and the lock goes immediately. With the
+#   lid shut, releasing would make logind suspend on the spot - it re-checks a
+#   closed lid after every event - so a machine deliberately kept awake with
+#   the lid closed would go to sleep on every `omarchy restart shell`. The
+#   holder keeps the lock for up to GRACE seconds instead, and lets go as
+#   soon as a newer inhibitor (the next shell's) is in place or the lid
+#   opens. If no shell comes back, the stock action returns after GRACE
+#   seconds.
+#
+# The plugin writes "ping" every few seconds. A shell whose event loop has
+# hung is alive but can no longer react to a pulled charger, so after
+# HEARTBEAT seconds of silence the supervisor treats it as gone.
+#
+# Time is counted in one-second waits, never read from a clock: bash's
+# SECONDS follows the wall clock, which jumps across a suspend or an NTP step
+# and would end the lock on every resume. A wait does not advance while the
+# machine sleeps.
+#
+# systemd-inhibit only starts its command once logind has granted the lock,
+# so the command prints "held <pid of systemd-inhibit>" first: that line is
+# how the plugin knows the inhibitor is real rather than merely requested,
+# and which logind entry is its own.
 
 set -u
 
-supervisor=$$
-parent=${PPID}
-inhibitor=
+WHO=${LID_INHIBIT_WHO:-Omarchy lid policy}
+WHY="Lid-close behavior chosen from the bar"
+GRACE=${LID_INHIBIT_GRACE:-30}
+HEARTBEAT=${LID_INHIBIT_HEARTBEAT:-20}
+LID_GLOB=${LID_STATE_GLOB:-/proc/acpi/button/lid/*/state}
+self=$(readlink -f -- "$0")
 
-stop() {
-  if [ -n "${inhibitor}" ]; then
-    kill -TERM "${inhibitor}" 2>/dev/null || true
-    wait "${inhibitor}" 2>/dev/null || true
-    inhibitor=
-  fi
+# Matches this plugin's systemd-inhibit processes and nothing else: Omarchy's
+# own clamshell inhibitor runs as --who=Omarchy, and the --why that follows
+# keeps a longer --who from matching as a prefix.
+pattern="^(/usr/bin/)?systemd-inhibit --what=handle-lid-switch --who=${WHO} --why="
+
+# 0 when the lid is shut or its state cannot be read, 1 when it is open.
+# Unknown counts as shut: in the grace period that only means holding a little
+# longer, never suspending a machine that was meant to stay awake.
+lid_closed() {
+  local state_file state found=0 reply
+  for state_file in $LID_GLOB; do
+    [[ -r $state_file ]] || continue
+    found=1
+    read -r state <"$state_file" 2>/dev/null || state=""
+    [[ $state == *closed* ]] && return 0
+  done
+  (( found )) && return 1
+
+  # No ACPI lid (Apple Silicon's SMC, for one): only logind reads the switch.
+  reply=$(busctl --timeout=2 get-property org.freedesktop.login1 \
+    /org/freedesktop/login1 org.freedesktop.login1.Manager LidClosed 2>/dev/null)
+  [[ $reply == "b false" ]] && return 1
+  return 0
 }
-trap 'stop; exit 0' TERM INT HUP EXIT
 
-systemd-inhibit --what=handle-lid-switch \
-  --who="Omarchy lid policy" \
-  --why="Lid-close behavior chosen from the bar" \
-  --mode=block \
-  sh -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' sh "${supervisor}" &
-inhibitor=$!
+# Kernel start time of a process, in clock ticks since boot (field 22 of
+# /proc/PID/stat; the comm field may hold spaces, so cut after its ")").
+start_time() {
+  local stat rest
+  read -r stat <"/proc/$1/stat" 2>/dev/null || return 1
+  rest=${stat##*) }
+  set -- $rest
+  printf '%s\n' "${20}"
+}
 
-while kill -0 "${parent}" 2>/dev/null && kill -0 "${inhibitor}" 2>/dev/null; do
-  sleep 1
-done
+# Whether PID $1 is still a running process that started at tick $2. kill -0
+# is not enough: a process nobody has reaped yet (Quickshell reaps its
+# children from its event loop, which is exactly what is stuck when the shell
+# hangs) is a zombie that kill -0 still finds. The start time guards against
+# the pid being reused.
+alive() {
+  local stat rest state
+  read -r stat <"/proc/$1/stat" 2>/dev/null || return 1
+  rest=${stat##*) }
+  set -- "$2" $rest
+  state=$2
+  [[ $state != Z && $state != X ]] || return 1
+  [[ -z $1 || ${21} == "$1" ]]
+}
 
-stop
+# A newer inhibitor of ours than $1 that logind has granted: a systemd-inhibit
+# with a child has its lock (see the header). Only newer ones count, so two
+# holders orphaned in quick succession cannot each take the other for the
+# successor and both let go: the older yields, the newer keeps its grace.
+successor_held() {
+  local own=$1 pid own_start start
+  own_start=$(start_time "$own") || own_start=0
+  for pid in $(pgrep -u "$(id -u)" -f -- "$pattern"); do
+    [[ $pid == "$own" ]] && continue
+    start=$(start_time "$pid") || continue
+    if (( start < own_start )) || { (( start == own_start )) && (( pid < own )); }; then
+      continue
+    fi
+    pgrep -P "$pid" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# End every one of our inhibitors except $1. systemd-inhibit takes its command
+# down with it (it forks with a parent-death signal), so this is all it takes.
+sweep() {
+  local keep=${1:-} pid
+  for pid in $(pgrep -u "$(id -u)" -f -- "$pattern"); do
+    [[ $pid == "$keep" ]] && continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
+hold() {
+  local supervisor=$1 own=$PPID supervisor_start waited=0
+
+  trap 'exit 0' TERM INT HUP
+  supervisor_start=$(start_time "$supervisor") || supervisor_start=""
+  printf 'held %s\n' "$own" 2>/dev/null || true
+
+  while alive "$supervisor" "$supervisor_start"; do
+    sleep 1
+  done
+
+  # The supervisor is gone without releasing: the shell went away.
+  while (( waited < GRACE )); do
+    lid_closed || exit 0
+    successor_held "$own" && exit 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  exit 0
+}
+
+inhibitor=""
+
+release() {
+  [[ -n $inhibitor ]] || return 0
+  kill -TERM "$inhibitor" 2>/dev/null || true
+  wait "$inhibitor" 2>/dev/null || true
+  inhibitor=""
+}
+
+supervise() {
+  local parent=$PPID parent_start line status eof=0 swept=0 silent=0
+  parent_start=$(start_time "$parent") || parent_start=""
+
+  # A signal is not a release (see the header): exit and leave the lock to
+  # the holder's grace period.
+  trap 'exit 0' TERM INT HUP
+
+  # A background job's stdin is /dev/null, so only this loop reads the
+  # plugin's commands.
+  systemd-inhibit --what=handle-lid-switch --who="$WHO" --why="$WHY" \
+    --mode=block bash "$self" --hold "$$" &
+  inhibitor=$!
+
+  while alive "$parent" "$parent_start" && kill -0 "$inhibitor" 2>/dev/null; do
+    # Make before break: our own lock first, then retire whatever an earlier
+    # shell left holding the lid.
+    if (( ! swept )) && pgrep -P "$inhibitor" >/dev/null 2>&1; then
+      sweep "$inhibitor"
+      swept=1
+    fi
+
+    if (( eof )); then
+      sleep 1
+      silent=$((silent + 1))
+    elif IFS= read -r -t 1 line; then
+      silent=0
+      if [[ $line == release ]]; then
+        release
+        exit 0
+      fi
+    else
+      status=$?
+      # Above 128 is the one-second timeout; anything else is end of input,
+      # after which reading would spin.
+      if (( status > 128 )); then
+        silent=$((silent + 1))
+      else
+        eof=1
+      fi
+    fi
+
+    # A hung shell is treated like a vanished one (see the header). Judged
+    # only after reading, so a ping already waiting in the pipe counts.
+    if (( HEARTBEAT > 0 && silent > HEARTBEAT )); then
+      exit 0
+    fi
+  done
+
+  # Either the inhibitor ended (nothing to release) or the shell is gone (the
+  # holder decides). Neither is a release.
+  exit 0
+}
+
+case ${1:-} in
+  --hold)
+    hold "${2:?supervisor pid}"
+    ;;
+  --sweep)
+    sweep ""
+    ;;
+  "")
+    supervise
+    ;;
+  *)
+    printf 'usage: lid-inhibit [--sweep]\n' >&2
+    exit 2
+    ;;
+esac
