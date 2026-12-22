@@ -152,6 +152,13 @@ test("plugin locks on close unless Omarchy does or the toggle is off", () => {
   assert.strictEqual(P.pluginShouldLock(true, false), true)
   assert.strictEqual(P.pluginShouldLock(true, true), false)
   assert.strictEqual(P.pluginShouldLock(false, false), false)
+  // With Omarchy's binding present the lock is confirmed, not assumed.
+  assert.strictEqual(P.confirmLockDue(true, true), true)
+  assert.strictEqual(P.confirmLockDue(false, true), false)
+  assert.strictEqual(P.confirmLockDue(true, false), false)
+  assert.strictEqual(P.sessionConfirmedLocked("true\n"), true)
+  for (const reply of ["false", "", "Target not found", undefined, null])
+    assert.strictEqual(P.sessionConfirmedLocked(reply), false, String(reply))
 })
 test("undock with the lid shut locks only when the session stays up", () => {
   assert.strictEqual(P.shouldLockAfterUndock(true, false, "keep"), true)

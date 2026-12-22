@@ -134,7 +134,8 @@ Panel {
   }
 
   function lockRowSubtitle() {
-    if (root.nativeLidLock) return "Omarchy locks on lid close"
+    if (root.nativeLidLock && root.lockOnLid) return "Omarchy locks first; checked, and locked here if it did not"
+    if (root.nativeLidLock) return "Off here; Omarchy's own lid binding may still lock"
     if (root.lockOnLid) return "Locks as the lid closes, unless a display is attached"
     return "Off: a closed lid that keeps running stays unlocked"
   }
@@ -338,12 +339,10 @@ Panel {
               id: lockSwitch
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              // With Omarchy's own hook in place the toggle has nothing left
-              // to control, so it reports what happens instead of pretending
-              // to be a switch. Otherwise it can be set ahead of time, in any
-              // mode.
-              checked: root.nativeLidLock ? true : root.lockOnLid
-              interactive: root.ready && !root.nativeLidLock
+              // It can be set ahead of time, in any mode. With Omarchy's own
+              // binding in place it controls the check after each close.
+              checked: root.lockOnLid
+              interactive: root.ready
               foreground: root.foreground
               onToggled: if (root.ready) root.service.setLockOnLid(!root.lockOnLid)
             }

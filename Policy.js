@@ -172,14 +172,29 @@ function effectiveAction(held, otherHolderCount, logindAction) {
   return logindAction
 }
 
-// Whether the plugin itself locks as the lid closes. Omarchy's own
-// lid-close binding locks independently when present, so the plugin stays out
-// of its way. Otherwise it locks on every undocked close, as Omarchy's script
+// Whether the plugin itself locks as the lid closes. Where Omarchy's own
+// lid-close binding is present the plugin gives it a moment first (see
+// confirmLockDue). Otherwise it locks on every undocked close, as Omarchy's script
 // does: locking ahead of a suspend costs nothing, while deciding from a
 // snapshot of who holds the lid could miss a close that keeps running.
 // Docking is checked separately.
 function pluginShouldLock(lockOnLid, nativeLidLock) {
   return lockOnLid === true && nativeLidLock !== true
+}
+
+// Omarchy's lid-close binding is present, but what it runs cannot be read
+// back (a Lua binding reports only an id), and a customized binding may not
+// lock at all. So the plugin does not take the binding's word for it: shortly
+// after an undocked close it asks the lock screen whether the session is
+// locked, and locks it itself when it is not.
+function confirmLockDue(lockOnLid, nativeLidLock) {
+  return lockOnLid === true && nativeLidLock === true
+}
+
+// The lock screen's answer to `isLocked`. Anything but a plain "true" - no
+// answer, an error, "false" - leaves the session to be locked here.
+function sessionConfirmedLocked(reply) {
+  return String(reply === undefined || reply === null ? "" : reply).trim() === "true"
 }
 
 // After a display is unplugged with the lid still shut, somebody has to lock

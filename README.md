@@ -89,9 +89,10 @@ not walking away. The toggle is in the panel.
 Omarchy 4.5 already binds the lid switch to `omarchy-system-lid-close`, which
 locks the same way and independently of any inhibitor. When the binding for
 this machine's own switch is present the plugin recognises it (re-checked
-whenever Hyprland reloads its config), leaves the locking to it, and the toggle
-reports what Omarchy is doing instead of offering a switch that could not turn
-it off. The plugin's own lock remains the fallback for older installs.
+whenever Hyprland reloads its config) and lets Omarchy lock first. It does not
+assume the binding locks, because a customized one may do something else: three
+seconds after an undocked close it asks the lock screen, and locks the session
+itself if it is still unlocked. The toggle controls that check.
 
 A docked close that skipped the lock is not forgotten: if the display is
 unplugged while the lid is still shut and the machine keeps running, the

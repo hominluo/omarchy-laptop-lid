@@ -526,6 +526,9 @@ Item {
         }
         if (Policy.pluginShouldLock(root.lockOnLid, root.nativeLidLock)) {
           root.lock()
+        } else if (Policy.confirmLockDue(root.lockOnLid, root.nativeLidLock)) {
+          // Omarchy's binding should be locking right now; check that it did.
+          nativeLockCheck.restart()
         } else if (root.monitorRemovedSinceOpen
                    && Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction)) {
           // Omarchy decided at the close itself, possibly while the display
@@ -558,6 +561,32 @@ Item {
         if (Policy.hasExternalOutput(text) === true) return
         if (!Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction)) return
         root.lockSkippedDocked = false
+        root.lock()
+      }
+    }
+  }
+
+  // Long enough for Omarchy's lid-close script to have asked for the lock,
+  // short enough that an unlocked session is not left open for long.
+  Timer {
+    id: nativeLockCheck
+    interval: 3000
+    onTriggered: {
+      if (!root.lidClosed || root.lockSkippedDocked) return
+      if (!Policy.confirmLockDue(root.lockOnLid, root.nativeLidLock)) return
+      if (!lockStateProbe.running) lockStateProbe.running = true
+    }
+  }
+
+  Process {
+    id: lockStateProbe
+    command: ["omarchy-shell", "lock", "isLocked"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (Policy.sessionConfirmedLocked(text)) return
+        if (!root.lidClosed || root.lockSkippedDocked) return
+        console.warn("Laptop Lid: Omarchy's lid binding did not lock the session; locking it")
         root.lock()
       }
     }

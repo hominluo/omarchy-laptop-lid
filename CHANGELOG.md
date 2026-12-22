@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1
+
+- With Omarchy's lid-close binding present, the plugin no longer takes it on
+  trust that the binding locks. A customized binding that does something else
+  used to switch the plugin's own lock off, so an undocked laptop could stay
+  awake and unlocked with "Lock on lid close" on. Three seconds after an
+  undocked close the plugin now asks the lock screen, and locks the session if
+  it is still unlocked. The toggle is a real switch again in that case.
+
 ## 1.2.0
 
 - Qt 6.12 (Omarchy 4.5 and later) has a `Color` type of its own that can hide
