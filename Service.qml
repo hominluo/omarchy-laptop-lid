@@ -12,7 +12,7 @@ import "Policy.js" as Policy
 // lid watchers, and a mode picked on one screen left the other copy holding
 // the lid open. Everything with state or a process lives here, once; each
 // Panel.qml is only a view that finds this service through
-// bar.shell.serviceFor() and calls setMode()/setLockOnLid().
+// bar.shell.serviceFor() and calls its set...() functions.
 //
 // Why an inhibitor and not the logind config: /etc/systemd/logind.conf.d is
 // root-owned, so a bar switch would need an authentication prompt for every
@@ -21,6 +21,10 @@ import "Policy.js" as Policy
 // applies instantly, and goes away with the session. bin/lid-inhibit holds
 // it; see that file for how a shell restart hands the lock over instead of
 // dropping it with the lid shut.
+//
+// An inhibitor can only stop logind. Where sleep was chosen and logind would
+// leave the machine up - Omarchy has it ignore the lid on external power -
+// the service asks for the sleep itself (bin/lid-sleep, see "sleeping").
 //
 // The flip side is that an inhibitor blocks logind's whole lid action,
 // including Omarchy's lock-before-suspend. Omarchy 4.5 locks on lid close
@@ -49,22 +53,28 @@ Item {
   // Next to this file wherever the plugin is installed, not a fixed path.
   readonly property string inhibitScript: root.localPath("bin/lid-inhibit")
   readonly property string nativeLockScript: root.localPath("bin/native-lid-lock")
+  readonly property string sleepScript: root.localPath("bin/lid-sleep")
 
   function localPath(relative) {
     return decodeURIComponent(String(Qt.resolvedUrl(relative)).replace(/^file:\/\//, ""))
   }
 
-  readonly property var modeOrder: Policy.MODES
-
   // ---------- chosen policy (state.json) ----------
 
-  // Default: suspend, i.e. stock logind behaviour. Installing the plugin does
-  // not change what the lid does until a mode is picked.
-  property string mode: "suspend"
+  // What closing the lid does on each power source (Policy.CHOICES). The
+  // default is to leave both to the system: installing the plugin does not
+  // change what the lid does until something is picked.
+  property string acChoice: "system"
+  property string batteryChoice: "system"
+  // Battery level at which staying awake on battery ends. 0 is never.
+  property int batteryFloor: 10
+  // Stay awake for one close, whatever the choices say.
+  property bool next: false
+  property bool nextClosed: false
   property bool lockOnLid: true
   property bool stateReady: false
   // stateReady was forced by the safety timeout, not by a load, a first run
-  // or a user choice: the mode in force is a default nobody chose.
+  // or a user choice: the policy in force is a default nobody chose.
   property bool stateFromFallback: false
   // Set as soon as the user picks anything, so a slow state load cannot
   // overwrite a fresh choice.
@@ -110,21 +120,48 @@ Item {
 
   // ---------- decisions ----------
 
-  readonly property bool shouldInhibit: Policy.shouldInhibit(root.mode, root.runningOnBattery)
+  readonly property string choice: Policy.currentChoice(
+    root.acChoice, root.batteryChoice, root.next, root.runningOnBattery)
+  // Changes with every pick, and never with the power source.
+  readonly property string policyKey: [root.acChoice, root.batteryChoice, root.next].join("/")
+  // Too little battery left to stay awake. Latched, so see updateFloor().
+  property bool lowBattery: false
+
+  function updateFloor() {
+    root.lowBattery = Policy.floorHit(root.lowBattery, root.batteryFloor, root.runningOnBattery, root.batteryPercent)
+  }
+  onBatteryPercentChanged: root.updateFloor()
+  onBatteryFloorChanged: root.updateFloor()
+  onRunningOnBatteryChanged: root.updateFloor()
+
+  readonly property bool shouldInhibit: Policy.shouldInhibit(root.choice, root.lowBattery)
 
   readonly property var lidResolution: Policy.lidAction(root.logind, root.externalPower)
   // What logind would do with a close if nobody inhibited it.
   readonly property string lidAction: root.lidResolution.action
   readonly property string lidActionSource: root.lidResolution.source
-  readonly property bool lidActionSleeps: Policy.actionSleeps(root.lidAction)
-  readonly property bool docked: root.logindReady && root.logind.Docked === true
+  // A display somebody sits at. logind misses some (USB-C on some machines),
+  // so Hyprland's list counts too.
+  readonly property bool displayAttached: {
+    var list = Hyprland.monitors ? Hyprland.monitors.values : []
+    for (var i = 0; i < list.length; i++)
+      if (list[i] && Policy.isExternalOutput(list[i].name)) return true
+    return false
+  }
+  readonly property bool docked: root.displayAttached || (root.logindReady && root.logind.Docked === true)
 
-  // Every mode but awake leaves some power half to logind, and depends on
-  // logind sleeping there. The conflict is judged on that half, not on the
-  // power source of the moment: an AC-only policy is only broken by what
-  // logind does on battery. null when nothing is broken.
-  readonly property var policyConflict: root.logindReady ? Policy.policyConflict(root.mode, root.logind) : null
-  readonly property bool policyConflicts: root.policyConflict !== null
+  // Sleep was chosen, but logind is set to shut down or restart instead: the
+  // one thing the plugin does not step in front of. null when nothing is.
+  readonly property var policyConflict: root.logindReady
+    ? Policy.policyConflict(root.acChoice, root.batteryChoice, root.logind) : null
+
+  // What a close comes to on each power source, for the panel.
+  readonly property string acOutcome: root.outcomeFor(root.acChoice, true)
+  readonly property string batteryOutcome: root.outcomeFor(root.batteryChoice, false)
+
+  function outcomeFor(choice, external) {
+    return Policy.outcome(choice, !external && root.lowBattery, external, root.logind, root.docked)
+  }
 
   // ---------- the inhibitor ----------
 
@@ -134,9 +171,10 @@ Item {
   // The systemd-inhibit holding our lock (from the helper's "held <pid>"),
   // so logind's list can tell our entry from one an earlier shell left.
   property int ownInhibitorPid: 0
-  // The mode the current inhibitor was started for: when the policy turns
-  // against holding while the mode is unchanged, the power source moved.
-  property string heldForMode: ""
+  // The choices the current inhibitor was started for: when the policy turns
+  // against holding while they are unchanged, the power source moved or the
+  // battery ran low.
+  property string heldForPolicy: ""
   property bool releasing: false
   property string lastError: ""
   property int failures: 0
@@ -151,7 +189,8 @@ Item {
 
   // What a lid close does right now: "keep" or one of logind's actions.
   readonly property string effectiveAction:
-    Policy.effectiveAction(root.inhibitHeld, root.otherHolders.length, root.lidAction)
+    Policy.effectiveAction(root.inhibitHeld, root.otherHolders.length, root.choice, root.lowBattery,
+      root.externalPower, root.logind, root.docked)
 
   // ---------- lid switch ----------
 
@@ -186,10 +225,16 @@ Item {
   function loadState(text) {
     if (!root.stateTouched) {
       var parsed = Policy.parseState(text)
-      if (parsed.mode !== undefined) root.mode = parsed.mode
+      if (parsed.ac !== undefined) root.acChoice = parsed.ac
+      if (parsed.battery !== undefined) root.batteryChoice = parsed.battery
+      if (parsed.batteryFloor !== undefined) root.batteryFloor = parsed.batteryFloor
+      if (parsed.next !== undefined) root.next = parsed.next
+      if (parsed.nextClosed !== undefined) root.nextClosed = parsed.nextClosed
       if (parsed.lockOnLid !== undefined) root.lockOnLid = parsed.lockOnLid
     }
+    root.updateFloor()
     root.stateReady = true
+    root.trackNext()
   }
 
   function saveState() {
@@ -205,27 +250,71 @@ Item {
       'dir="$0"; '
         + 'mkdir -p "$dir" || exit 1; '
         + 'tmp="$dir/.state.$$.tmp"; '
-        + 'printf \'{"mode":"%s","lockOnLid":%s}\\n\' "$1" "$2" > "$tmp" || exit 1; '
+        + 'printf \'%s\\n\' "$1" > "$tmp" || exit 1; '
         + 'mv -f "$tmp" "$dir/state.json"',
-      root.stateDir, root.mode, root.lockOnLid ? "true" : "false"
+      root.stateDir,
+      Policy.formatState({
+        ac: root.acChoice, battery: root.batteryChoice, batteryFloor: root.batteryFloor,
+        next: root.next, nextClosed: root.nextClosed, lockOnLid: root.lockOnLid
+      })
     ]
     saveProc.running = true
   }
 
-  function setMode(m) {
-    if (!Policy.isMode(m) || root.mode === m) return
+  // Somebody picked something: from here on the state is a choice, whatever
+  // the file turns out to hold.
+  function picked() {
     root.stateTouched = true
     root.stateReady = true
     root.stateFromFallback = false
-    root.mode = m
+    root.sleepError = ""
     root.saveState()
+  }
+
+  // Both at once, so a change of both is one change to the inhibitor.
+  function setChoices(ac, battery) {
+    if (!Policy.isChoice(ac) || !Policy.isChoice(battery)) return
+    if (root.acChoice === ac && root.batteryChoice === battery) return
+    root.holdSync = true
+    root.acChoice = ac
+    root.batteryChoice = battery
+    root.holdSync = false
+    root.picked()
+    root.policyChanged()
+  }
+
+  function setAcChoice(c) { root.setChoices(c, root.batteryChoice) }
+  function setBatteryChoice(c) { root.setChoices(root.acChoice, c) }
+
+  function setBatteryFloor(n) {
+    if (!Policy.isFloor(n) || root.batteryFloor === n) return
+    root.batteryFloor = n
+    root.picked()
+  }
+
+  function setNext(v) {
+    v = v === true
+    if (root.next === v) return
+    root.nextClosed = v && root.lidClosed
+    root.next = v
+    root.picked()
+    root.policyChanged()
   }
 
   function setLockOnLid(v) {
     v = v === true
     if (root.lockOnLid === v) return
-    root.stateTouched = true
     root.lockOnLid = v
+    root.picked()
+  }
+
+  // Move "stay awake next time" along with the lid, once both are known.
+  function trackNext() {
+    if (!root.stateReady || !root.lidSeen) return
+    var n = Policy.advanceNext(root.next, root.nextClosed, root.lidClosed)
+    if (n.next === root.next && n.nextClosed === root.nextClosed) return
+    root.nextClosed = n.nextClosed
+    root.next = n.next
     root.saveState()
   }
 
@@ -236,7 +325,7 @@ Item {
     printErrors: false
     onLoaded: root.loadState(text())
     // No state.json yet (first run) is not an error: keep the defaults.
-    onLoadFailed: root.stateReady = true
+    onLoadFailed: root.loadState("")
   }
 
   Process {
@@ -250,7 +339,7 @@ Item {
 
   // ---------- inhibitor lifecycle ----------
 
-  // Armed only once the saved mode and the power source are known. Then
+  // Armed only once the saved choices and the power source are known. Then
   // either take the lock (the helper retires an earlier shell's holder after
   // its own lock is granted, so a closed lid is never left uninhibited in
   // between), or, when nothing should be held, retire such holders now.
@@ -259,7 +348,7 @@ Item {
   function start() {
     if (root.started) return
     root.started = true
-    // Never retire an earlier shell's holder on a mode nobody chose.
+    // Never retire an earlier shell's holder on a policy nobody chose.
     if (!root.shouldInhibit && !root.stateFromFallback) root.sweep()
     root.syncInhibitor()
   }
@@ -376,8 +465,8 @@ Item {
   }
 
   // With the lid shut a release suspends the machine at once, and cannot be
-  // taken back. When only the power source moved (the mode is the one the
-  // inhibitor was started for), confirm it with a fresh reading first.
+  // taken back. When nobody picked anything (the power source moved, or the
+  // battery ran low), confirm it with a fresh reading first.
   Timer {
     id: powerConfirm
     interval: 6000
@@ -396,13 +485,16 @@ Item {
     releaseFallback.restart()
   }
 
+  // Set while setChoices() is between its two assignments.
+  property bool holdSync: false
+
   function syncInhibitor() {
-    if (!root.started) return
+    if (!root.started || root.holdSync) return
     if (root.shouldInhibit) {
       powerConfirm.stop()
-      // Follows mode changes made while holding, so a later power-only
-      // change is still recognised as one.
-      root.heldForMode = root.mode
+      // Follows picks made while holding, so a later power-only change is
+      // still recognised as one.
+      root.heldForPolicy = root.policyKey
       if (!inhibitor.running) {
         rearmTimer.stop()
         inhibitor.running = true
@@ -411,7 +503,7 @@ Item {
     }
     rearmTimer.stop()
     if (!inhibitor.running || root.releasing) return
-    if (root.lidClosed && root.mode === root.heldForMode) {
+    if (root.lidClosed && root.policyKey === root.heldForPolicy) {
       if (!powerConfirm.running) {
         powerConfirm.restart()
         root.refresh()
@@ -422,6 +514,51 @@ Item {
   }
 
   onShouldInhibitChanged: root.syncInhibitor()
+
+  // ---------- sleeping ----------
+
+  // The lid is shut, sleep was chosen, and nothing but this service is going
+  // to do it. Somebody else's lid inhibitor means they want it awake.
+  readonly property bool sleepDue: root.started && root.logindReady && root.lidSeen && root.lidClosed
+    && !root.inhibitHeld && root.otherHolders.length === 0
+    && Policy.needsOwnSleep(root.choice, root.lowBattery, root.externalPower, root.logind, root.docked)
+  // This is the close itself: sleep right away. In every other case - a
+  // display unplugged or a charger plugged in with the lid already shut, a
+  // wake-up nobody opened the lid for, a shell that started with it shut, a
+  // sleep that was refused - wait a minute first. Displays drop out for
+  // moments, and a machine that will not stay asleep must not be hammered.
+  property bool sleepAtOnce: false
+  property string sleepError: ""
+
+  onSleepDueChanged: if (!root.sleepDue) root.sleepAtOnce = false
+
+  Timer {
+    interval: root.sleepAtOnce ? 2000 : 60000
+    repeat: true
+    running: root.sleepDue
+    onTriggered: {
+      root.sleepAtOnce = false
+      if (sleepProc.running) return
+      sleepProc.reason = ""
+      sleepProc.command = ["bash", root.sleepScript, Policy.sleepAction(root.logind)]
+      sleepProc.running = true
+    }
+  }
+
+  // Checks the lid and the displays once more itself before it asks.
+  Process {
+    id: sleepProc
+    property string reason: ""
+    stderr: SplitParser {
+      onRead: data => {
+        if (sleepProc.reason === "") sleepProc.reason = String(data).trim().substring(0, 200)
+      }
+    }
+    onExited: exitCode => {
+      root.sleepError = exitCode === 1 ? (sleepProc.reason || "unknown error") : ""
+      if (exitCode === 1) console.warn("Laptop Lid: sleep was refused: " + root.sleepError)
+    }
+  }
 
   // ---------- lid switch ----------
 
@@ -498,12 +635,15 @@ Item {
     // Starting with the lid already shut is not a close and never locks, but
     // if it is docked an unplug later still has to lock.
     if (firstSample && closed && !baselineProbe.running) baselineProbe.running = true
+    root.trackNext()
     if (!firstSample && closed && wasOpen) root.lidClosedNow()
     // A release held back for the closed lid may go ahead now it is open.
     if (!closed && powerConfirm.running) root.syncInhibitor()
   }
 
   function lidClosedNow() {
+    root.sleepError = ""
+    root.sleepAtOnce = root.sleepDue
     root.refresh()
     // Always look: even when Omarchy does the locking, the service has to
     // know whether the close was docked, for the undock check below.
@@ -530,7 +670,7 @@ Item {
           // Omarchy's binding should be locking right now; check that it did.
           nativeLockCheck.restart()
         } else if (root.monitorRemovedSinceOpen
-                   && Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction)) {
+                   && Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction, root.sleepDue)) {
           // Omarchy decided at the close itself, possibly while the display
           // that is gone now was still attached, and skipped its lock.
           root.lock()
@@ -559,7 +699,7 @@ Item {
       onStreamFinished: {
         if (!root.lidClosed || !root.lockSkippedDocked) return
         if (Policy.hasExternalOutput(text) === true) return
-        if (!Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction)) return
+        if (!Policy.shouldLockAfterUndock(root.lockOnLid, root.nativeLidLock, root.effectiveAction, root.sleepDue)) return
         root.lockSkippedDocked = false
         root.lock()
       }
@@ -661,7 +801,7 @@ Item {
     // Our own holder left behind (a release that ended in a signal, an
     // earlier shell's grace holder) while nothing should be held: retire it
     // rather than let it keep the lid for the rest of its grace period. Not
-    // on a mode nobody chose, and not over and over for the same holders.
+    // on a policy nobody chose, and not over and over for the same holders.
     if (root.started && !root.shouldInhibit && !inhibitor.running && !root.stateFromFallback
         && root.strayHolders > 0) {
       var key = root.otherHolders.filter(function(h) { return h.stray }).map(function(h) { return h.pid }).join(",")
@@ -700,10 +840,10 @@ Item {
   }
 
   // Power source and docked state have no change signal: poll, faster while
-  // a mode depends on the power source. Each tick also re-checks the
+  // the policy depends on the power source. Each tick also re-checks the
   // inhibitor, which covers a helper that failed to start at all.
   Timer {
-    interval: root.mode === "ac" || root.mode === "battery" ? 5000 : 15000
+    interval: root.acChoice !== root.batteryChoice ? 5000 : 15000
     repeat: true
     running: true
     onTriggered: {
@@ -746,10 +886,10 @@ Item {
     }
   }
 
-  onModeChanged: {
+  function policyChanged() {
     root.refresh()
-    // Keeps heldForMode current when the new mode holds too (awake -> ac on
-    // AC changes nothing else), so a later power-only change is recognised.
+    // Keeps heldForPolicy current when the new choices hold too (awake on AC
+    // stays, battery changes), so a later power-only change is recognised.
     root.syncInhibitor()
   }
 
@@ -761,18 +901,52 @@ Item {
 
   // ---------- scripting ----------
   //
-  //   omarchy-shell io.github.hominluo.lid.ctl mode ac
+  //   omarchy-shell io.github.hominluo.lid.ctl ac sleep
+  //   omarchy-shell io.github.hominluo.lid.ctl battery awake
+  //   omarchy-shell io.github.hominluo.lid.ctl next on
+  //   omarchy-shell io.github.hominluo.lid.ctl floor 20
   //   omarchy-shell io.github.hominluo.lid.ctl lock off
   //   omarchy-shell io.github.hominluo.lid.ctl status
   IpcHandler {
     target: "io.github.hominluo.lid.ctl"
 
+    function ac(choice: string): string {
+      var c = String(choice).trim().toLowerCase()
+      if (!Policy.isChoice(c)) return "invalid choice: " + c + " (expected " + Policy.CHOICES.join(", ") + ")"
+      root.setAcChoice(c)
+      return root.acChoice
+    }
+
+    function battery(choice: string): string {
+      var c = String(choice).trim().toLowerCase()
+      if (!Policy.isChoice(c)) return "invalid choice: " + c + " (expected " + Policy.CHOICES.join(", ") + ")"
+      root.setBatteryChoice(c)
+      return root.batteryChoice
+    }
+
+    // Both at once, by the names 1.x used.
     function mode(m: string): string {
       var v = String(m).trim().toLowerCase()
-      if (!Policy.isMode(v))
-        return "invalid mode: " + v + " (expected " + Policy.MODES.join(", ") + ")"
-      root.setMode(v)
-      return root.mode
+      var c = Policy.modeChoices(v)
+      if (!c) return "invalid mode: " + v + " (expected " + Object.keys(Policy.MODES).join(", ") + ")"
+      root.setChoices(c.ac, c.battery)
+      return Policy.modeName(root.acChoice, root.batteryChoice)
+    }
+
+    function floor(percent: string): string {
+      var s = String(percent).trim().toLowerCase()
+      var n = s === "off" ? 0 : Number(s)
+      if (s === "" || !Policy.isFloor(n)) return "invalid level: " + s + " (expected off, 10, 20 or 30)"
+      root.setBatteryFloor(n)
+      return root.batteryFloor > 0 ? String(root.batteryFloor) : "off"
+    }
+
+    function next(v: string): string {
+      var s = String(v).trim().toLowerCase()
+      if (s === "on" || s === "true" || s === "1") root.setNext(true)
+      else if (s === "off" || s === "false" || s === "0") root.setNext(false)
+      else return "invalid value: " + s + " (expected on or off)"
+      return root.next ? "on" : "off"
     }
 
     function lock(v: string): string {
@@ -786,14 +960,22 @@ Item {
     function status(): string {
       return JSON.stringify({
         version: root.pluginVersion,
-        mode: root.mode,
+        mode: Policy.modeName(root.acChoice, root.batteryChoice),
+        ac: root.acChoice,
+        battery: root.batteryChoice,
+        batteryFloor: root.batteryFloor,
+        batteryPercent: root.batteryPercent,
+        lowBattery: root.lowBattery,
+        next: root.next,
         lockOnLid: root.lockOnLid,
         requested: root.shouldInhibit,
         inhibiting: root.inhibitHeld,
         inhibitorProcess: inhibitor.running,
         lastError: root.lastError,
         effective: root.effectiveAction,
-        conflict: root.policyConflicts,
+        sleepDue: root.sleepDue,
+        sleepError: root.sleepError,
+        conflict: root.policyConflict !== null,
         conflictDetail: root.policyConflict,
         onBattery: root.runningOnBattery,
         onExternalPower: root.externalPower,

@@ -1,0 +1,68 @@
+#!/bin/bash
+# Put the machine to sleep because its lid is shut.
+#
+#   lid-sleep suspend|hibernate|hybrid-sleep|suspend-then-hibernate|sleep
+#
+# logind does this itself on most lid closes. Omarchy tells it to ignore the
+# lid on external power, and an inhibitor can only stop logind, not make it
+# act, so Service.qml runs this where sleep was chosen and logind would stay
+# up. Everything is checked again here, at the last moment: the shell's view
+# can be a second old, and a laptop that sleeps under somebody's hands or a
+# docked one is worse than one that stays awake.
+#
+# It asks logind over D-Bus with interactive=false: no password prompt, and a
+# program that blocks sleep is respected. Omarchy's sleep hook locks the
+# screen on the way, as for any other sleep.
+#
+# Exit: 0 asked, 10 the lid is open, 11 a display is connected, 1 refused
+# (logind's reason on stderr), 2 usage.
+
+set -u
+
+LID_GLOB=${LID_STATE_GLOB:-/proc/acpi/button/lid/*/state}
+DRM=${OMARCHY_DRM_PATH:-/sys/class/drm}
+manager=(org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager)
+
+case ${1:-} in
+  suspend) method=Suspend ;;
+  hibernate) method=Hibernate ;;
+  hybrid-sleep) method=HybridSleep ;;
+  suspend-then-hibernate) method=SuspendThenHibernate ;;
+  sleep) method=Sleep ;;
+  *)
+    printf 'usage: lid-sleep suspend|hibernate|hybrid-sleep|suspend-then-hibernate|sleep\n' >&2
+    exit 2
+    ;;
+esac
+
+# Only a lid that reads as shut counts; one that cannot be read is open.
+lid_closed() {
+  local state_file state found=0
+  for state_file in $LID_GLOB; do
+    [[ -r $state_file ]] || continue
+    found=1
+    read -r state <"$state_file" 2>/dev/null || state=""
+    [[ $state == *closed* ]] && return 0
+  done
+  (( found )) && return 1
+  [[ $(busctl --timeout=2 get-property "${manager[@]}" LidClosed 2>/dev/null) == "b true" ]]
+}
+
+# Connected at all, not merely in use: a display that has dropped out for a
+# moment is still plugged in.
+display_connected() {
+  local status
+  for status in "$DRM"/card*-*/status; do
+    [[ -r $status ]] || continue
+    [[ $status =~ -(eDP|LVDS|DSI)-[^/]+/status$ ]] && continue
+    [[ $(<"$status") == connected ]] && return 0
+  done
+  return 1
+}
+
+lid_closed || exit 10
+display_connected && exit 11
+
+reply=$(busctl --timeout=20 call "${manager[@]}" "$method" b false 2>&1) && exit 0
+printf '%s\n' "${reply#Call failed: }" >&2
+exit 1

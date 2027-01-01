@@ -4,15 +4,48 @@
 // feeds them live values and the panel reads the results; nothing here
 // touches QML, so the rules can be checked with node (see tests/policy.test.js).
 
-var MODES = ["awake", "ac", "battery", "suspend"]
+// What the lid may do on one power source. "system" leaves it to whatever
+// Omarchy and logind are set to, which is also what a fresh install does.
+var CHOICES = ["sleep", "awake", "system"]
+
+// Battery levels at which a laptop kept awake on battery goes to sleep
+// after all. 0 turns that off.
+var FLOORS = [0, 10, 20, 30]
+// Once the floor is reached the level has to climb this far above it before
+// staying awake counts again, so a reading that wobbles cannot flap.
+var FLOOR_MARGIN = 3
+
+// The four modes of 1.x, as a pair of choices. Still accepted by `ctl mode`
+// and read from a 1.x state file.
+var MODES = {
+  awake: { ac: "awake", battery: "awake" },
+  ac: { ac: "awake", battery: "sleep" },
+  battery: { ac: "sleep", battery: "awake" },
+  suspend: { ac: "sleep", battery: "sleep" },
+  system: { ac: "system", battery: "system" }
+}
 var OWN_WHO = "Omarchy lid policy"
 
 // Lid actions that put the machine to sleep. "ignore" leaves it awake, "lock"
 // only locks the screen, and poweroff/reboot/halt/kexec take it down.
 var SLEEP_ACTIONS = ["suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate", "sleep"]
 
-function isMode(m) {
-  return MODES.indexOf(m) !== -1
+function isChoice(c) {
+  return CHOICES.indexOf(c) !== -1
+}
+
+function isFloor(n) {
+  return FLOORS.indexOf(n) !== -1
+}
+
+function modeChoices(m) {
+  return Object.prototype.hasOwnProperty.call(MODES, m) ? MODES[m] : null
+}
+
+// The 1.x name for a pair of choices, or "custom" when it has none.
+function modeName(ac, battery) {
+  for (var m in MODES) if (MODES[m].ac === ac && MODES[m].battery === battery) return m
+  return "custom"
 }
 
 function actionSleeps(action) {
@@ -37,12 +70,22 @@ function runningOnBattery(logindReady, logindExternalPower, upowerOnBattery, bat
   return upowerOnBattery === true || batteryDischarging === true
 }
 
-// The one decision the plugin exists to make.
-function shouldInhibit(mode, onBattery) {
-  if (mode === "awake") return true
-  if (mode === "ac") return !onBattery
-  if (mode === "battery") return onBattery
-  return false
+// The choice that applies now. "Stay awake next time" outranks both.
+function currentChoice(ac, battery, next, onBattery) {
+  if (next === true) return "awake"
+  return onBattery ? battery : ac
+}
+
+// Whether the battery is too low to keep a shut laptop running. wasHit is the
+// previous answer (see FLOOR_MARGIN). An unknown level never counts as low.
+function floorHit(wasHit, floor, onBattery, percent) {
+  if (!(floor > 0) || onBattery !== true || !(percent >= 0)) return false
+  return percent <= floor || (wasHit === true && percent < floor + FLOOR_MARGIN)
+}
+
+// Whether to hold logind's lid inhibitor.
+function shouldInhibit(choice, lowBattery) {
+  return choice === "awake" && lowBattery !== true
 }
 
 function nonEmpty(v) {
@@ -138,38 +181,55 @@ function strayHolderCount(holders) {
   return n
 }
 
-// The lid actions a mode leaves to logind: the power half(s) in which the
-// plugin steps aside. "ac" lets go on battery, "battery" on external power,
-// "suspend" on both, "awake" never. Each entry is lidAction()'s answer for
-// that half plus the half it is for.
-function releaseActions(mode, cfg) {
-  var halves = []
-  if (mode === "ac") halves = [false]
-  else if (mode === "battery") halves = [true]
-  else if (mode === "suspend") halves = [false, true]
-  var out = []
-  for (var i = 0; i < halves.length; i++) {
-    var r = lidAction(cfg, halves[i])
-    out.push({ action: r.action, source: r.source, externalPower: halves[i] })
-  }
-  return out
+// How to sleep when the plugin has to ask for it: the way this machine's lid
+// action sleeps, where that is a sleep at all, else a plain suspend.
+function sleepAction(cfg) {
+  var a = (cfg || {}).HandleLidSwitch
+  return actionSleeps(a) ? a : "suspend"
 }
 
-// The first released half in which logind would not sleep, or null. That is
-// the half of the mode the system config breaks.
-function policyConflict(mode, cfg) {
-  var actions = releaseActions(mode, cfg)
-  for (var i = 0; i < actions.length; i++)
-    if (!actionSleeps(actions[i].action)) return actions[i]
+function wantsSleep(choice, lowBattery) {
+  return choice === "sleep" || (choice === "awake" && lowBattery === true)
+}
+
+// Whether a close has to be turned into a sleep by the plugin. An inhibitor
+// can only stop logind from acting, never make it act, and Omarchy tells
+// logind to ignore the lid on external power (30-lid-external-power.conf,
+// for docked laptops whose display drops out for a moment). So where sleep is
+// wanted and logind would leave the machine up, the plugin asks for the sleep
+// itself - never with a display connected, which is what that setting is for.
+function needsOwnSleep(choice, lowBattery, externalPower, cfg, docked) {
+  if (docked === true || !wantsSleep(choice, lowBattery)) return false
+  return actionStaysUp(lidAction(cfg, externalPower).action)
+}
+
+// What a lid close comes to on one power source: "keep" or an action.
+function outcome(choice, lowBattery, externalPower, cfg, docked) {
+  if (shouldInhibit(choice, lowBattery)) return "keep"
+  if (needsOwnSleep(choice, lowBattery, externalPower, cfg, docked)) return sleepAction(cfg)
+  return lidAction(cfg, externalPower).action
+}
+
+// The power source on which sleep was chosen but logind would take the
+// machine down instead, or null. Everything else the plugin can deliver.
+function policyConflict(ac, battery, cfg) {
+  var halves = [[battery, false], [ac, true]]
+  for (var i = 0; i < halves.length; i++) {
+    if (halves[i][0] !== "sleep") continue
+    var r = lidAction(cfg, halves[i][1])
+    if (!actionSleeps(r.action) && !actionStaysUp(r.action))
+      return { action: r.action, source: r.source, externalPower: halves[i][1] }
+  }
   return null
 }
 
 // What a lid close does right now: "keep" while any lid inhibitor is
-// actually held (ours, confirmed by the helper, or someone else's),
-// otherwise logind's own action.
-function effectiveAction(held, otherHolderCount, logindAction) {
+// actually held (ours, confirmed by the helper, or someone else's). While
+// ours is wanted but not granted, logind's own action is the honest answer.
+function effectiveAction(held, otherHolderCount, choice, lowBattery, externalPower, cfg, docked) {
   if (held || otherHolderCount > 0) return "keep"
-  return logindAction
+  if (shouldInhibit(choice, lowBattery)) return lidAction(cfg, externalPower).action
+  return outcome(choice, lowBattery, externalPower, cfg, docked)
 }
 
 // Whether the plugin itself locks as the lid closes. Where Omarchy's own
@@ -201,9 +261,10 @@ function sessionConfirmedLocked(reply) {
 // if the close-time lock was skipped for docking and the session stays up:
 // without an inhibitor logind would now suspend (and Omarchy's sleep hook
 // lock), but with one nothing else will. Omarchy's own lid lock does not fire
-// again either, so this applies whichever of the two would have locked.
-function shouldLockAfterUndock(lockOnLid, nativeLidLock, effective) {
-  return (lockOnLid === true || nativeLidLock === true) && actionStaysUp(effective)
+// again either, so this applies whichever of the two would have locked. A
+// sleep the plugin still has to ask for is a minute away, so that locks too.
+function shouldLockAfterUndock(lockOnLid, nativeLidLock, effective, ownSleep) {
+  return (lockOnLid === true || nativeLidLock === true) && (actionStaysUp(effective) || ownSleep === true)
 }
 
 // Internal panels are not always eDP: older Intel machines expose LVDS and
@@ -221,6 +282,11 @@ function isVirtualOutput(name) {
   return n.indexOf("headless") === 0 || n === "fallback"
 }
 
+function isExternalOutput(name) {
+  var n = String(name || "")
+  return n !== "" && !isInternalOutput(n) && !isVirtualOutput(n)
+}
+
 // hyprctl monitors -j → whether any enabled output is a real external display.
 // Undefined when the reply cannot be read, so the caller can choose to keep
 // the lock rather than skip it on a failed probe.
@@ -235,13 +301,13 @@ function hasExternalOutput(json) {
   for (var i = 0; i < list.length; i++) {
     var m = list[i] || {}
     if (m.disabled === true) continue
-    var name = String(m.name || "")
-    if (name !== "" && !isInternalOutput(name) && !isVirtualOutput(name)) return true
+    if (isExternalOutput(m.name)) return true
   }
   return false
 }
 
-// Parse state.json. Unknown or malformed fields are dropped, never guessed.
+// Parse state.json, of this version or 1.x. Unknown or malformed fields are
+// dropped, never guessed.
 function parseState(text) {
   var parsed
   try {
@@ -250,40 +316,56 @@ function parseState(text) {
     return {}
   }
   var out = {}
-  if (parsed && typeof parsed.mode === "string" && isMode(parsed.mode)) out.mode = parsed.mode
-  if (parsed && typeof parsed.lockOnLid === "boolean") out.lockOnLid = parsed.lockOnLid
+  if (!parsed || typeof parsed !== "object") return out
+  var old = typeof parsed.mode === "string" ? modeChoices(parsed.mode) : null
+  if (isChoice(parsed.ac)) out.ac = parsed.ac
+  else if (old) out.ac = old.ac
+  if (isChoice(parsed.battery)) out.battery = parsed.battery
+  else if (old) out.battery = old.battery
+  if (isFloor(parsed.batteryFloor)) out.batteryFloor = parsed.batteryFloor
+  if (typeof parsed.next === "boolean") out.next = parsed.next
+  if (typeof parsed.nextClosed === "boolean") out.nextClosed = parsed.nextClosed
+  if (typeof parsed.lockOnLid === "boolean") out.lockOnLid = parsed.lockOnLid
   return out
+}
+
+// `mode` is there for 1.x, should someone go back to it.
+function formatState(s) {
+  var out = {
+    version: 2, ac: s.ac, battery: s.battery, batteryFloor: s.batteryFloor,
+    next: s.next, nextClosed: s.nextClosed, lockOnLid: s.lockOnLid
+  }
+  var mode = modeName(s.ac, s.battery)
+  if (mode !== "custom" && mode !== "system") out.mode = mode
+  return JSON.stringify(out)
+}
+
+// "Stay awake next time" lasts for one close: armed until the lid shuts,
+// over when it opens again. Written down, so a shell restart in between does
+// not lose it. Returns the new { next, nextClosed }.
+function advanceNext(next, nextClosed, lidClosed) {
+  if (next !== true) return { next: false, nextClosed: false }
+  if (lidClosed) return { next: true, nextClosed: true }
+  return nextClosed ? { next: false, nextClosed: false } : { next: true, nextClosed: false }
 }
 
 // ---------- words ----------
 
-function modeTitle(m) {
-  if (m === "awake") return "Keep running"
-  if (m === "ac") return "Keep running on AC"
-  if (m === "battery") return "Keep running on battery"
-  return "Suspend"
+// The i18n key for what an action does to the laptop.
+function actionKey(a) {
+  if (a === "keep" || a === "ignore") return "awake"
+  if (a === "lock") return "lock"
+  if (actionSleeps(a)) return "sleep"
+  if (a === "poweroff" || a === "halt") return "off"
+  return "restart"
 }
 
-function modeSubtitle(m) {
-  if (m === "awake") return "Awake with the lid shut, battery or AC"
-  if (m === "ac") return "Suspends on battery - safe in a bag"
-  if (m === "battery") return "Suspends whenever it is plugged in"
-  return "Stock behaviour: closing the lid suspends"
-}
-
-// Bare infinitives, so every sentence can be built from one table.
-function actionVerb(a) {
-  if (a === "keep") return "keep it running"
-  if (a === "suspend") return "suspend"
-  if (a === "hibernate") return "hibernate"
-  if (a === "hybrid-sleep") return "hybrid sleep"
-  if (a === "suspend-then-hibernate") return "suspend, then hibernate"
-  if (a === "sleep") return "sleep"
-  if (a === "lock") return "only lock the screen"
-  if (a === "poweroff") return "power the machine off"
-  if (a === "reboot" || a === "soft-reboot") return "reboot"
-  if (a === "kexec") return "reboot via kexec"
-  if (a === "halt") return "halt"
-  if (a === "ignore") return "do nothing"
-  return "do " + a
+// One glyph for the pair of outcomes, so the bar tells the four cases apart
+// by shape: laptop (awake on both), plug (awake on AC), battery (awake on
+// battery), zzz (sleeps on both).
+function glyph(awakeOnAc, awakeOnBattery) {
+  if (awakeOnAc && awakeOnBattery) return "\u{F0322}"
+  if (awakeOnAc) return "\u{F06A5}"
+  if (awakeOnBattery) return "\u{F008E}"
+  return "\u{F04B2}"
 }

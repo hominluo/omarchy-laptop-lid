@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.hominluo.lid",
   "name": "Laptop Lid",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "author": "Homin Luo",
   "license": "MIT",
-  "description": "Choose what closing the lid does - keep running, on AC only, on battery only, or suspend - from the bar, with no root, no password prompt and no system config to maintain.",
+  "description": "Choose what closing the lid does, separately for plugged in and on battery: sleep, stay awake, or leave it to the system. No root, no password prompt, no system files.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "Laptop Lid",
-    "description": "Lid-close policy: keeps the machine awake through a logind inhibitor, or steps out of the way and lets systemd suspend normally. One service drives every monitor's bar.",
+    "description": "What closing the lid does, plugged in and on battery. One service drives every monitor's bar.",
     "category": "System",
     "aliases": [
       "lid",

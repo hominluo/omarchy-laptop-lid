@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.0.0
+
+- **New panel.** Instead of four modes there are two plain choices, one for
+  plugged in and one for on battery: Sleep, Stay awake or Default. The top line
+  says what closing the lid does right now, and each choice says what it comes
+  to.
+- **Sleep works while plugged in again.** Omarchy 4.6 tells logind to ignore
+  the lid on external power, which left "Suspend" and "Keep running on battery"
+  awake on AC. The plugin now puts the laptop to sleep itself there, never with
+  a display connected. The old panel also advised removing that Omarchy file,
+  which was wrong; the advice is gone.
+- **Stay awake next time**: keep running for one lid close, then back to your
+  choices. Also on a right-click of the bar icon. Survives a shell restart.
+- **Sleep anyway at** 10%, 20% or 30% battery when it stays awake on battery.
+  Starts at 10%; "Never" turns it off.
+- **Default** leaves a power source to the system. New installs start with it
+  on both, so installing still changes nothing.
+- The panel works from the keyboard: arrows or hjkl, Enter, Tab, Esc.
+- German, Spanish, French and Simplified Chinese.
+- The bar icon shows what the lid does on both power sources, whichever way it
+  was decided.
+- A refused sleep is shown with the system's reason, and tried again after a
+  minute.
+- `ctl` gains `ac`, `battery`, `next` and `floor`. `ctl mode` and 1.x settings
+  carry over. If 1.x was on "Suspend", closing the lid now sleeps on AC too.
+- `ctl status`: `mode` can be `custom`, and `conflict` is now only reported
+  where the system would power off or restart. New fields: `ac`, `battery`,
+  `batteryFloor`, `batteryPercent`, `lowBattery`, `next`, `sleepDue`,
+  `sleepError`.
+
 ## 1.2.1
 
 - With Omarchy's lid-close binding present, the plugin no longer takes it on

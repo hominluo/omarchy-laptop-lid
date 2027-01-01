@@ -6,9 +6,13 @@ import qs.Commons as Commons
 import "Policy.js" as Policy
 
 // The bar cell and its panel. The bar builds one of these per monitor, so it
-// owns nothing: mode, inhibitor, lid watcher and logind state all live in
-// Service.qml, found through bar.shell.serviceFor(). Every copy reads the same
-// service, so a choice made on any screen is the choice on all of them.
+// owns nothing but its keyboard cursor: choices, inhibitor, lid watcher and
+// logind state all live in Service.qml, found through bar.shell.serviceFor().
+// Every copy reads the same service, so a pick made on any screen is the pick
+// on all of them.
+//
+// The panel answers one question at the top (what happens if I close it now?)
+// and asks two below it: what should happen plugged in, and what on battery.
 Panel {
   id: root
   moduleName: "io.github.hominluo.lid"
@@ -33,134 +37,163 @@ Panel {
     onTriggered: root.bindService()
   }
 
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   // ---------- the service's state, with safe values until it is bound ----------
 
   readonly property bool ready: root.service !== null
-  readonly property string mode: ready ? service.mode : "suspend"
+  readonly property string acChoice: ready ? service.acChoice : "system"
+  readonly property string batteryChoice: ready ? service.batteryChoice : "system"
+  readonly property string acOutcome: ready ? service.acOutcome : "suspend"
+  readonly property string batteryOutcome: ready ? service.batteryOutcome : "suspend"
+  readonly property int batteryFloor: ready ? service.batteryFloor : 0
+  readonly property bool next: ready && service.next
   readonly property bool lockOnLid: ready ? service.lockOnLid : true
-  readonly property bool nativeLidLock: ready && service.nativeLidLock
-  readonly property bool requested: ready && service.shouldInhibit
-  readonly property bool held: ready && service.inhibitHeld
-  readonly property bool pending: ready && service.inhibitPending
+  readonly property bool runningOnBattery: ready && service.runningOnBattery
+  readonly property bool batteryPresent: ready && service.batteryPresent
+  readonly property bool lowBattery: ready && service.lowBattery
+  readonly property bool docked: ready && service.docked
   readonly property string effective: ready ? service.effectiveAction : "suspend"
   readonly property var otherHolders: ready ? service.otherHolders : []
 
-  readonly property color hoverFill: bar
-    ? Style.hoverFillFor(bar.foreground, Commons.Color.accent)
-    : Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-  readonly property color selectedFill: bar
-    ? Style.selectedFillFor(bar.foreground, Commons.Color.accent)
-    : Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
-  readonly property color dim: Qt.darker(root.foreground, 1.5)
+  readonly property color dim: Qt.darker(root.foreground, 1.4)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
   // ---------- presentation ----------
 
-  // Outline glyphs on purpose: the filled battery and laptop-off codepoints
-  // collapse into blobs at the row's 14 px. The bar, the panel header and the
-  // mode's row wear the same glyph, so a mode is one shape everywhere. Colour
-  // carries no meaning: the bar's active colour is the urgent red.
-  function modeGlyph(m) {
-    if (m === "awake") return "󰌢"
-    if (m === "ac") return "󰚥"
-    if (m === "battery") return "󰂎"
-    return "󰒲"
-  }
+  function staysAwake(outcome) { return Policy.actionKey(outcome) === "awake" }
 
-  function holderText(h) {
-    return h.why !== "" ? h.who + " (" + h.why + ")" : h.who
-  }
+  // Shape tells the cases apart, never colour: the bar's active colour is the
+  // urgent red, and a laptop kept awake on purpose is not a fault.
+  readonly property string barGlyph: root.next
+    ? Policy.glyph(true, true)
+    : Policy.glyph(root.staysAwake(root.acOutcome), root.staysAwake(root.batteryOutcome))
+
+  // Every row starts with a glyph in a column of this width, so the labels
+  // below each other line up.
+  readonly property real glyphColumn: Style.space(24)
+
+  function percent(n) { return Commons.I18n.formatNumber(n) + "%" }
 
   function heroTitle() {
-    if (!root.ready) return "Starting the lid service…"
-    return "Closing the lid will " + Policy.actionVerb(root.effective)
+    if (!root.ready) return strings.t("hero.starting")
+    return strings.t("hero." + Policy.actionKey(root.effective))
   }
 
   function heroMeta() {
     if (!root.ready) return ""
-    var s = root.service
-    var bits = []
-    if (!s.batteryPresent) {
-      bits.push(s.externalPower ? "Plugged in" : "No battery detected")
-    } else {
-      bits.push(s.runningOnBattery ? "On battery" : "On AC")
-      if (s.batteryPercent >= 0) bits.push(s.batteryPercent + "%")
-    }
-    if (s.lidSeen) bits.push(s.lidClosed ? "lid shut" : "lid open")
-    if (s.docked) bits.push("docked")
-    return bits.join("  ·  ")
+    var source = root.runningOnBattery ? strings.t("source.battery") : strings.t("source.ac")
+    return root.batteryPresent && service.batteryPercent >= 0
+      ? source + "  ·  " + root.percent(service.batteryPercent) : source
   }
 
   function barTooltip() {
-    if (!root.ready) return "Laptop Lid · starting"
-    var text = Policy.modeTitle(root.mode) + " · lid close will " + Policy.actionVerb(root.effective)
-    if (root.pending) text += " (inhibitor not held yet)"
-    return text
+    if (!root.ready) return strings.t("hero.starting")
+    return strings.t("tip." + Policy.actionKey(root.effective)) + "\n"
+      + (root.next ? strings.t("tip.nextOff") : strings.t("tip.nextOn"))
   }
 
-  // Requested but not granted: say so instead of promising "keep running".
-  function pendingMessage() {
+  // What the choice comes to, which is not always what its button says: a
+  // display, a low battery or a system setting can change it.
+  function caption(external) {
+    var choice = external ? root.acChoice : root.batteryChoice
+    var key = Policy.actionKey(external ? root.acOutcome : root.batteryOutcome)
+    if (choice === "system") return strings.t("system." + key)
+    if (choice === "awake") return !external && root.lowBattery ? strings.t("caption.low") : strings.t("caption.awake")
+    if (key === "sleep") return strings.t("caption.sleep")
+    return key === "awake" && root.docked ? strings.t("caption.docked") : strings.t("system." + key)
+  }
+
+  // At most a few words each, and only when there is something to say.
+  readonly property var notices: {
+    var out = []
+    if (!root.ready) return out
     var s = root.service
-    var msg = Policy.modeTitle(root.mode) + " is selected, but logind has not granted the lid inhibitor"
-    if (s.lastError !== "") msg += ": " + s.lastError
-    return msg + (s.failures > 0 ? ". Retrying every few seconds." : ". Waiting for it.")
-  }
-
-  function holdersMessage() {
-    var names = root.otherHolders.map(root.holderText).join(", ")
-    if (root.held) return "Also holding the lid: " + names + "."
-    return names + " is keeping the machine awake on lid close for now, whatever the mode here says."
-  }
-
-  // Docked is the common case and has a different remedy from a drop-in, so
-  // name the setting that is actually in force.
-  // The conflict is about the power half where the mode steps aside, which
-  // need not be the one the machine is on right now.
-  function conflictMessage() {
-    var c = root.service.policyConflict
-    if (!c) return ""
-    var verb = Policy.actionVerb(c.action)
-    if (c.source === "HandleLidSwitchDocked")
-      return "A dock or external display is connected, so logind uses its docked action and "
-        + "a lid close will " + verb + " (HandleLidSwitchDocked, ignore by default). "
-        + "This is stock logind behaviour, not a fault: unplug the display, or set "
-        + "HandleLidSwitchDocked, if the suspend modes should apply while docked."
-    var half = c.externalPower ? "plugged in" : "on battery"
-    return Policy.modeTitle(root.mode) + " leaves the lid to logind " + half + ", and there logind's "
-      + c.source + " setting makes a lid close " + verb + " instead of sleeping. A drop-in in "
-      + "/etc/systemd/logind.conf.d outranks this plugin - a leftover 30-lid-ignore.conf "
-      + "is the usual one. Remove it and reload systemd-logind."
-  }
-
-  function lockRowSubtitle() {
-    if (root.nativeLidLock && root.lockOnLid) return "Omarchy locks first; checked, and locked here if it did not"
-    if (root.nativeLidLock) return "Off here; Omarchy's own lid binding may still lock"
-    if (root.lockOnLid) return "Locks as the lid closes, unless a display is attached"
-    return "Off: a closed lid that keeps running stays unlocked"
-  }
-
-  function statusLine() {
-    if (!root.ready) return ""
-    var s = root.service
-    var state = root.held ? "held" : (root.requested ? "requested" : "released")
-    var text = "inhibitor " + state
-    if (s.pluginMayLock) text += "  ·  locks on close"
-    return text
+    if (s.inhibitPending)
+      out.push({ glyph: "󰀦", text: s.lastError !== ""
+        ? strings.t("notice.refused").arg(s.lastError) : strings.t("notice.waiting") })
+    if (s.sleepError !== "")
+      out.push({ glyph: "󰀦", text: strings.t("notice.sleepError").arg(s.sleepError) })
+    if (s.policyConflict)
+      out.push({ glyph: "󰀦", text: strings.t("notice.conflict").arg(s.policyConflict.source) })
+    if (root.otherHolders.length > 0 && !s.inhibitHeld)
+      out.push({ glyph: "󰋽", text: strings.t("notice.others").arg(root.otherHolders.map(function(h) { return h.who }).join(", ")) })
+    if (s.inhibitHeld && root.runningOnBattery)
+      out.push({ glyph: "󰋽", text: strings.t("notice.hot") })
+    return out
   }
 
   onOpenedChanged: {
+    root.cursorActive = false
     if (!root.opened || !root.ready) return
+    root.cursorRow = root.runningOnBattery && root.batteryPresent ? "battery" : "ac"
+    root.cursorColumn = root.selectedColumn(root.cursorRow)
     root.service.refresh()
     root.service.probeNativeLock()
   }
 
-  // While the panel is open, keep its numbers fresh whatever the mode.
+  // While the panel is open, keep its numbers fresh whatever the policy.
   Timer {
     interval: 5000
     repeat: true
     running: root.opened && root.ready
     onTriggered: root.service.refresh()
+  }
+
+  // ---------- the cursor: one highlight, shared by keyboard and mouse ----------
+
+  property bool cursorActive: false
+  property string cursorRow: "ac"
+  property int cursorColumn: 0
+
+  readonly property bool floorShown: root.batteryPresent && (root.batteryChoice === "awake" || root.next)
+  readonly property var rows: ["ac"]
+    .concat(root.batteryPresent ? ["battery"] : [])
+    .concat(root.floorShown ? ["floor"] : [])
+    .concat(["next", "lock"])
+
+  onRowsChanged: if (root.rows.indexOf(root.cursorRow) === -1) root.cursorRow = "battery"
+
+  function rowValues(row) {
+    if (row === "ac" || row === "battery") return Policy.CHOICES
+    return row === "floor" ? Policy.FLOORS : []
+  }
+
+  function selectedColumn(row) {
+    var value = row === "ac" ? root.acChoice : (row === "battery" ? root.batteryChoice : root.batteryFloor)
+    return Math.max(0, root.rowValues(row).indexOf(value))
+  }
+
+  function moveCursor(dx, dy) {
+    // The first key only shows where the cursor is.
+    if (!root.cursorActive) { root.cursorActive = true; return }
+    if (dy !== 0) {
+      var at = Math.max(0, root.rows.indexOf(root.cursorRow))
+      var to = Math.max(0, Math.min(root.rows.length - 1, at + dy))
+      if (to === at) return
+      root.cursorRow = root.rows[to]
+      root.cursorColumn = root.selectedColumn(root.cursorRow)
+    } else {
+      var last = root.rowValues(root.cursorRow).length - 1
+      root.cursorColumn = Math.max(0, Math.min(Math.max(0, last), root.cursorColumn + dx))
+    }
+  }
+
+  function hoverCursor(row, column) {
+    root.cursorActive = true
+    root.cursorRow = row
+    root.cursorColumn = column
+  }
+
+  function pick(row, column) {
+    if (!root.ready) return
+    var value = root.rowValues(row)[column]
+    if (row === "ac") root.service.setAcChoice(value)
+    else if (row === "battery") root.service.setBatteryChoice(value)
+    else if (row === "floor") root.service.setBatteryFloor(value)
+    else if (row === "next") root.service.setNext(!root.next)
+    else if (row === "lock") root.service.setLockOnLid(!root.lockOnLid)
   }
 
   // ---------- bar item ----------
@@ -172,10 +205,13 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.modeGlyph(root.mode)
+    text: root.barGlyph
     active: false
     tooltipText: root.barTooltip()
-    onPressed: root.toggle()
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) { if (root.ready) root.service.setNext(!root.next) }
+      else root.toggle()
+    }
   }
 
   // ---------- panel ----------
@@ -193,6 +229,12 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onActivateRequested: {
+        if (root.cursorActive) root.pick(root.cursorRow, root.cursorColumn)
+        else root.cursorActive = true
+      }
+      onTabRequested: function(direction) { root.switchPanel(direction) }
       onCloseRequested: root.close()
 
       Column {
@@ -200,307 +242,331 @@ Panel {
         width: parent.width
         spacing: Style.space(14)
 
-        // ---------- Hero ----------
-        Row {
-          width: parent.width
-          spacing: Style.space(14)
-
-          Text {
+        PanelHero {
+          title: root.heroTitle()
+          meta: root.heroMeta()
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          iconComponent: Text {
             textFormat: Text.PlainText
-            text: root.modeGlyph(root.mode)
+            text: root.staysAwake(root.effective) ? Policy.glyph(true, true) : Policy.glyph(false, false)
             color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.display
-            anchors.verticalCenter: parent.verticalCenter
           }
+        }
 
-          Column {
-            width: parent.width - Style.space(14) - Style.font.display
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
+        PanelSeparator { foreground: root.foreground }
+
+        SourceSection {
+          row: "ac"
+          glyph: "󰚥"
+          title: strings.t("source.ac")
+          current: root.ready && !root.runningOnBattery
+          note: root.caption(true)
+        }
+
+        SourceSection {
+          visible: root.batteryPresent
+          row: "battery"
+          glyph: "󰁹"
+          title: strings.t("source.battery")
+          current: root.runningOnBattery
+          note: root.caption(false)
+
+          // Only when something can keep it awake on battery.
+          Item {
+            visible: root.floorShown
+            width: parent.width
+            implicitHeight: floorChips.implicitHeight
 
             Text {
               textFormat: Text.PlainText
-              text: root.heroTitle()
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
-              width: parent.width
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              visible: text !== ""
-              text: root.heroMeta()
+              text: strings.t("floor.title")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
-              width: parent.width
+              anchors.left: parent.left
+              anchors.right: floorChips.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Row {
+              id: floorChips
+              anchors.right: parent.right
+              spacing: Style.space(4)
+
+              Repeater {
+                model: Policy.FLOORS
+
+                Button {
+                  required property int modelData
+                  required property int index
+                  text: modelData > 0 ? root.percent(modelData) : strings.t("floor.never")
+                  fontSize: Style.font.caption
+                  fontFamily: root.fontFamily
+                  foreground: root.foreground
+                  horizontalPadding: Style.space(8)
+                  verticalPadding: Style.space(3)
+                  bordered: true
+                  selected: root.batteryFloor === modelData
+                  hasCursor: root.cursorActive && root.cursorRow === "floor" && root.cursorColumn === index
+                  onHovered: function(h) { if (h) root.hoverCursor("floor", index) }
+                  onClicked: root.pick("floor", index)
+                }
+              }
             }
           }
         }
 
-        // ---------- Mechanism ----------
         PanelSeparator { foreground: root.foreground }
 
         Column {
           width: parent.width
-          spacing: Style.space(6)
+          spacing: Style.space(4)
 
-          PanelSectionHeader {
-            text: "WHEN THE LID CLOSES"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
+          SwitchRow {
+            row: "next"
+            glyph: "󰅶"
+            title: strings.t("next.title")
+            subtitle: root.next ? strings.t("next.armed") : strings.t("next.subtitle")
+            checked: root.next
           }
+
+          SwitchRow {
+            row: "lock"
+            glyph: root.lockOnLid ? "󰌾" : "󰌿"
+            title: strings.t("lock.title")
+            subtitle: root.lockOnLid || !root.ready || !root.service.nativeLidLock
+              ? strings.t("lock.on") : strings.t("lock.off")
+            checked: root.lockOnLid
+          }
+        }
+
+        PanelSeparator {
+          visible: root.notices.length > 0
+          foreground: root.foreground
+        }
+
+        Column {
+          visible: root.notices.length > 0
+          width: parent.width
+          spacing: Style.space(8)
 
           Repeater {
-            model: Policy.MODES
+            model: root.notices
 
-            ChoiceRow {
-              required property string modelData
+            Row {
+              id: notice
+              required property var modelData
               width: parent.width
-              glyph: root.modeGlyph(modelData)
-              title: Policy.modeTitle(modelData)
-              subtitle: Policy.modeSubtitle(modelData)
-              active: root.mode === modelData
-              enabled: root.ready
-              onPicked: if (root.ready) root.service.setMode(modelData)
-            }
-          }
-        }
-
-        // ---------- Screen ----------
-        PanelSeparator { foreground: root.foreground }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          PanelSectionHeader {
-            text: "SCREEN"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-          }
-
-          Item {
-            width: parent.width
-            implicitHeight: Math.max(lockLabels.implicitHeight, lockSwitch.implicitHeight) + Style.space(6)
-            opacity: root.nativeLidLock ? 0.6 : 1.0
-
-            // Same glyph column as the mode rows, so the lock row lines up.
-            Text {
-              id: lockGlyph
-              textFormat: Text.PlainText
-              text: root.lockOnLid || root.nativeLidLock ? "󰌾" : "󰌿"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              width: Style.space(22)
-              horizontalAlignment: Text.AlignHCenter
-              anchors.left: parent.left
-              anchors.leftMargin: Style.space(6)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            Column {
-              id: lockLabels
-              anchors.left: lockGlyph.right
-              anchors.leftMargin: Style.space(8)
-              anchors.right: parent.right
-              anchors.rightMargin: lockSwitch.width + Style.space(12)
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(1)
 
               Text {
+                id: noticeGlyph
                 textFormat: Text.PlainText
-                text: "Lock screen on lid close"
+                text: notice.modelData.glyph
                 color: root.foreground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                elide: Text.ElideRight
-                width: parent.width
+                font.pixelSize: Style.font.subtitle
+                width: root.glyphColumn
               }
 
+              // May carry a program's name or the system's own words.
               Text {
                 textFormat: Text.PlainText
-                text: root.lockRowSubtitle()
-                color: root.dim
+                text: notice.modelData.text
+                color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+                maximumLineCount: 4
                 elide: Text.ElideRight
-                width: parent.width
+                width: notice.width - noticeGlyph.width
+                anchors.verticalCenter: noticeGlyph.verticalCenter
+                anchors.verticalCenterOffset: lineCount > 1 ? (height - noticeGlyph.height) / 2 : 0
               }
             }
-
-            ToggleSwitch {
-              id: lockSwitch
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              // It can be set ahead of time, in any mode. With Omarchy's own
-              // binding in place it controls the check after each close.
-              checked: root.lockOnLid
-              interactive: root.ready
-              foreground: root.foreground
-              onToggled: if (root.ready) root.service.setLockOnLid(!root.lockOnLid)
-            }
-          }
-        }
-
-        // ---------- Diagnostics ----------
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          PanelSeparator {
-            foreground: root.foreground
-            visible: root.ready && (root.pending || root.service.policyConflicts || root.otherHolders.length > 0)
-          }
-
-          // Requested is not held: never promise "keep running" before
-          // logind has granted the lock.
-          Text {
-            textFormat: Text.PlainText
-            visible: root.pending
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.pending ? root.pendingMessage() : ""
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
-
-          // Someone else's lid inhibitor outranks every mode that suspends.
-          Text {
-            textFormat: Text.PlainText
-            visible: root.otherHolders.length > 0
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.otherHolders.length > 0 ? root.holdersMessage() : ""
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-
-          // The one thing an inhibitor cannot do is outrank the system policy:
-          // if logind would ignore the lid - or only lock, or power off - every
-          // mode that expects logind to suspend is wrong, not only Suspend but
-          // also the unplugged half of "AC" and the plugged half of "Battery".
-          Text {
-            textFormat: Text.PlainText
-            visible: root.ready && root.service.policyConflicts
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: visible ? root.conflictMessage() : ""
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
-
-          // Heat and drain are the real cost of an awake closed lid; say so
-          // in the state where it applies instead of a permanent nag.
-          Text {
-            textFormat: Text.PlainText
-            visible: root.held && root.service.runningOnBattery
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: "On battery with the lid shut it keeps drawing power and warming up. "
-              + "Keep running on AC is the safe mode for a bag."
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            visible: text !== ""
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.statusLine()
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
           }
         }
       }
     }
   }
 
-  // A selectable row, styled like the audio panel's device rows.
-  component ChoiceRow: CursorSurface {
-    id: choice
+  // One power source: its name, the three things a close can do there, and
+  // what that comes to right now.
+  component SourceSection: Column {
+    id: section
+    required property string row
+    required property string glyph
+    required property string title
+    required property bool current
+    required property string note
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(6)
+
+    Item {
+      width: parent.width
+      implicitHeight: sectionTitle.implicitHeight
+
+      Text {
+        id: sectionGlyph
+        textFormat: Text.PlainText
+        text: section.glyph
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.subtitle
+        width: root.glyphColumn
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        id: sectionTitle
+        textFormat: Text.PlainText
+        text: section.title
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        elide: Text.ElideRight
+        anchors.left: sectionGlyph.right
+        anchors.right: nowLabel.left
+        anchors.rightMargin: Style.space(8)
+      }
+
+      // Which of the two applies at this moment.
+      Text {
+        id: nowLabel
+        textFormat: Text.PlainText
+        text: strings.t("source.now")
+        opacity: section.current ? 1 : 0
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+      }
+    }
+
+    Row {
+      id: segments
+      width: parent.width
+      spacing: Style.space(6)
+
+      Repeater {
+        model: Policy.CHOICES
+
+        Button {
+          required property string modelData
+          required property int index
+          width: (segments.width - segments.spacing * (Policy.CHOICES.length - 1)) / Policy.CHOICES.length
+          text: strings.t("choice." + modelData)
+          iconText: modelData === "sleep" ? Policy.glyph(false, false) : (modelData === "awake" ? Policy.glyph(true, true) : "")
+          iconSize: Style.font.body
+          fontFamily: root.fontFamily
+          foreground: root.foreground
+          bordered: true
+          enabled: root.ready
+          selected: (section.row === "ac" ? root.acChoice : root.batteryChoice) === modelData
+          hasCursor: root.cursorActive && root.cursorRow === section.row && root.cursorColumn === index
+          onHovered: function(h) { if (h) root.hoverCursor(section.row, index) }
+          onClicked: root.pick(section.row, index)
+        }
+      }
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      text: section.note
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
+      width: parent.width
+    }
+  }
+
+  // A labelled switch. The whole row is the target.
+  component SwitchRow: CursorSurface {
+    id: switchRow
+    required property string row
     required property string glyph
     required property string title
     required property string subtitle
-    required property bool active
-    signal picked()
+    required property bool checked
 
-    current: active
+    // The highlight reaches past the content, which stays on the panel's edge.
+    readonly property real bleed: Style.space(6)
+    x: -bleed
+    width: parent ? parent.width + bleed * 2 : 0
     foreground: root.foreground
-    fill: root.hoverFill
-    currentFill: root.selectedFill
-    implicitHeight: choiceInner.implicitHeight + Style.spacing.xl
+    hasCursor: root.cursorActive && root.cursorRow === row
+    implicitHeight: switchLabels.implicitHeight + Style.spacing.xl
 
-    Row {
-      id: choiceInner
+    Text {
+      id: switchGlyph
+      textFormat: Text.PlainText
+      text: switchRow.glyph
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.subtitle
+      width: root.glyphColumn
       anchors.left: parent.left
-      anchors.right: parent.right
+      anchors.leftMargin: switchRow.bleed
       anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(6)
-      anchors.rightMargin: Style.space(6)
-      spacing: Style.space(8)
+    }
+
+    Column {
+      id: switchLabels
+      anchors.left: switchGlyph.right
+      anchors.right: rowSwitch.left
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(1)
 
       Text {
         textFormat: Text.PlainText
-        text: choice.glyph
+        text: switchRow.title
         color: root.foreground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.title
-        width: Style.space(22)
-        horizontalAlignment: Text.AlignHCenter
-        anchors.verticalCenter: parent.verticalCenter
+        font.pixelSize: Style.font.body
+        elide: Text.ElideRight
+        width: parent.width
       }
 
-      Column {
-        width: parent.width - Style.space(22) - Style.space(8)
-        anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.space(1)
-
-        Text {
-          textFormat: Text.PlainText
-          text: choice.title
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          font.bold: choice.active
-          elide: Text.ElideRight
-          width: parent.width
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          visible: choice.subtitle !== ""
-          text: choice.subtitle
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-          width: parent.width
-        }
+      Text {
+        textFormat: Text.PlainText
+        text: switchRow.subtitle
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+        width: parent.width
       }
+    }
+
+    ToggleSwitch {
+      id: rowSwitch
+      anchors.right: parent.right
+      anchors.rightMargin: switchRow.bleed
+      anchors.verticalCenter: parent.verticalCenter
+      checked: switchRow.checked
+      interactive: false
+      foreground: root.foreground
     }
 
     MouseArea {
       anchors.fill: parent
       hoverEnabled: true
+      enabled: root.ready
       cursorShape: Qt.PointingHandCursor
-      onEntered: choice.hasCursor = true
-      onExited: choice.hasCursor = false
-      onClicked: choice.picked()
+      onEntered: root.hoverCursor(switchRow.row, 0)
+      onClicked: root.pick(switchRow.row, 0)
     }
   }
 }
