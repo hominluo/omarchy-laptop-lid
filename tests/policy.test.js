@@ -265,10 +265,21 @@ test("stay awake next time lasts for one close", () => {
   same(P.advanceNext(false, true, true), { next: false, nextClosed: false })
 })
 
-test("one glyph per pair of outcomes", () => {
-  const all = [P.glyph(true, true), P.glyph(true, false), P.glyph(false, true), P.glyph(false, false)]
-  assert.strictEqual(new Set(all).size, 4)
+test("one glyph per kind of outcome", () => {
+  const all = ["keep", "suspend", "lock", "poweroff", "reboot"].map(a => P.actionGlyph(a))
+  assert.strictEqual(new Set(all).size, 5)
   for (const g of all) assert.strictEqual(Array.from(g).length, 1)
+  assert.strictEqual(P.actionGlyph("ignore"), P.actionGlyph("keep"))
+  assert.strictEqual(P.actionGlyph("hibernate"), P.actionGlyph("suspend"))
+})
+// Plugged in with Sleep there and Stay awake on battery: the bar says sleep.
+test("the bar icon follows the power source in use", () => {
+  const icon = onBattery => {
+    const choice = P.currentChoice("sleep", "awake", false, onBattery)
+    return P.actionGlyph(P.effectiveAction(P.shouldInhibit(choice, false), 0, choice, false, !onBattery, omarchy, false))
+  }
+  assert.strictEqual(icon(false), P.actionGlyph("suspend"))
+  assert.strictEqual(icon(true), P.actionGlyph("keep"))
 })
 
 // Every catalog has English's keys and placeholders, and every key the QML

@@ -4,7 +4,7 @@ An Omarchy shell plugin that decides what closing the laptop lid does, from
 the bar. You choose once for when it is plugged in and once for when it is on
 battery.
 
-![panel](docs/panel.png)
+![The panel, set to sleep on both power sources, and to stay awake on battery](preview.png)
 
 ## What you can choose
 
@@ -23,10 +23,20 @@ Two more settings:
   to your choices. Right-clicking the bar icon does the same.
 
 With a display connected, closing the lid never puts the laptop to sleep while
-it is plugged in, unless the system itself is set to.
+it is plugged in, unless the system itself is set to. The panel always says
+what will really happen:
 
-The bar icon shows the result: a laptop (stays awake on both), a plug (only
-plugged in), a battery (only on battery) or "zzz" (sleeps on both).
+| Stay awake next time | With a display connected |
+| --- | --- |
+| ![Panel with Stay awake next time switched on](docs/next.png) | ![Panel saying it stays awake while a display is connected](docs/display.png) |
+
+The bar icon shows what closing the lid does right now, the same as the top of
+the panel. It changes when you pick something and when you plug in or unplug:
+
+| Icon | Closing the lid now |
+| --- | --- |
+| <img src="docs/bar-sleeps.png" width="48" alt="zzz"> | Puts it to sleep |
+| <img src="docs/bar-awake.png" width="48" alt="laptop"> | Keeps it awake |
 
 In the panel, the arrow keys or `hjkl` move, Enter picks, Esc closes.
 

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.hominluo.lid",
   "name": "Laptop Lid",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "Homin Luo",
   "license": "MIT",
   "description": "Choose what closing the lid does, separately for plugged in and on battery: sleep, stay awake, or leave it to the system. No root, no password prompt, no system files.",

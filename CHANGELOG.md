@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.1
+
+- The bar icon now shows what closing the lid does right now, the same as the
+  top of the panel: a laptop (stays awake) or "zzz" (sleeps). It used to stand
+  for both power sources together, so it could show a battery or a plug while
+  the panel said "Sleeps".
+- New screenshots.
+
 ## 2.0.0
 
 - **New panel.** Instead of four modes there are two plain choices, one for

@@ -62,13 +62,10 @@ Panel {
 
   // ---------- presentation ----------
 
-  function staysAwake(outcome) { return Policy.actionKey(outcome) === "awake" }
-
-  // Shape tells the cases apart, never colour: the bar's active colour is the
-  // urgent red, and a laptop kept awake on purpose is not a fault.
-  readonly property string barGlyph: root.next
-    ? Policy.glyph(true, true)
-    : Policy.glyph(root.staysAwake(root.acOutcome), root.staysAwake(root.batteryOutcome))
+  // What closing the lid does right now, in the bar and on the panel's top
+  // line alike. Never in colour: the bar's active colour is the urgent red,
+  // and a laptop kept awake on purpose is not a fault.
+  readonly property string nowGlyph: Policy.actionGlyph(root.effective)
 
   // Every row starts with a glyph in a column of this width, so the labels
   // below each other line up.
@@ -205,7 +202,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.barGlyph
+    text: root.nowGlyph
     active: false
     tooltipText: root.barTooltip()
     onPressed: function(mouseButton) {
@@ -249,7 +246,7 @@ Panel {
           fontFamily: root.fontFamily
           iconComponent: Text {
             textFormat: Text.PlainText
-            text: root.staysAwake(root.effective) ? Policy.glyph(true, true) : Policy.glyph(false, false)
+            text: root.nowGlyph
             color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.display
@@ -466,7 +463,7 @@ Panel {
           required property int index
           width: (segments.width - segments.spacing * (Policy.CHOICES.length - 1)) / Policy.CHOICES.length
           text: strings.t("choice." + modelData)
-          iconText: modelData === "sleep" ? Policy.glyph(false, false) : (modelData === "awake" ? Policy.glyph(true, true) : "")
+          iconText: modelData === "sleep" ? Policy.actionGlyph("suspend") : (modelData === "awake" ? Policy.actionGlyph("keep") : "")
           iconSize: Style.font.body
           fontFamily: root.fontFamily
           foreground: root.foreground

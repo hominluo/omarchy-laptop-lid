@@ -360,12 +360,14 @@ function actionKey(a) {
   return "restart"
 }
 
-// One glyph for the pair of outcomes, so the bar tells the four cases apart
-// by shape: laptop (awake on both), plug (awake on AC), battery (awake on
-// battery), zzz (sleeps on both).
-function glyph(awakeOnAc, awakeOnBattery) {
-  if (awakeOnAc && awakeOnBattery) return "\u{F0322}"
-  if (awakeOnAc) return "\u{F06A5}"
-  if (awakeOnBattery) return "\u{F008E}"
-  return "\u{F04B2}"
+// What an action looks like. The bar, the panel's top line and the buttons
+// share these, so the same shape always means the same thing: laptop (stays
+// awake), zzz (sleeps), lock, power, restart.
+function actionGlyph(a) {
+  var key = actionKey(a)
+  if (key === "awake") return "\u{F0322}"
+  if (key === "sleep") return "\u{F04B2}"
+  if (key === "lock") return "\u{F033E}"
+  if (key === "off") return "\u{F0425}"
+  return "\u{F0709}"
 }
